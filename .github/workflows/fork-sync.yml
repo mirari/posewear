@@ -1,0 +1,66 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '17 22 * * *' # 06:17 Asia/Shanghai
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/fork-sync.yml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-sync-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'mirari/posewear' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - name: Keep exactly one fork commit above upstream main
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$*" >&2; exit 1; }
+          file=.github/workflows/fork-sync.yml
+          overlay=.posewear-fork
+          upstream=https://github.com/atuizz/posewear.git
+          old=$(git rev-parse HEAD)
+          base=$(git show -s --format=%P HEAD)
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || fail 'Expected a single-parent fork commit.'
+          git diff --quiet "$base" "$old" -- . ":(exclude)$file" ":(exclude)$overlay/**" ||
+            fail 'Unexpected changes outside fork configuration.'
+          git cat-file -e "$old:$overlay/build.py"
+
+          git fetch --no-tags "$upstream" refs/heads/main
+          target=$(git rev-parse FETCH_HEAD)
+          if [[ "$target" == "$base" ]]; then
+            echo "Already in sync with $target." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git merge-base --is-ancestor "$base" "$target" ||
+            fail 'Upstream history diverged from the previous base; refusing to discard history.'
+          for path in "$file" "$overlay"; do
+            if git cat-file -e "$base:$path" 2>/dev/null || git cat-file -e "$target:$path" 2>/dev/null; then
+              fail "Upstream owns $path; refusing to shadow it."
+            fi
+          done
+
+          # Build from Git objects: never check out or execute incoming upstream code.
+          git read-tree "$target"
+          git update-index --add --cacheinfo "100644,$(git rev-parse "$old:$file"),$file"
+          git read-tree --prefix="$overlay/" "$old:$overlay"
+          tree=$(git write-tree)
+          new=$(git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit-tree "$tree" -p "$target" -m 'ci: keep fork in sync with upstream')
+          git push --force-with-lease="refs/heads/main:$old" origin "$new:refs/heads/main"
+          echo "Synced to $target with fork tip $new." >> "$GITHUB_STEP_SUMMARY"
